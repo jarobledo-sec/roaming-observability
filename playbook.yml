@@ -1,0 +1,116 @@
+---
+- name: Desplegar laboratorio 5G (Open5GS + UERANSIM + monitorizacion)'
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+  vars:
+    num_ues: 6
+    ki:  "465B5CE8B199B49FAA5F0A2EE238A6BC"
+    opc: "E8ED289DEBA952E4283B54E88E6183CA"
+    imsi_base: "99970000000000"   # 14 digitos; se le añade el numero del UE al final
+
+  tasks:
+    - name: Cargar modulos SCTP y TUN
+      ansible.builtin.command: "modprobe {{ item }}"
+      loop: [sctp, tun]
+      changed_when: false
+
+    - name: Crear la red obs5g
+      containers.podman.podman_network:
+        name: obs5g
+        state: present
+
+    - name: Construir la imagen open5gs-ueransim
+      containers.podman.podman_image:
+        name: open5gs-ueransim
+        path: "{{ playbook_dir }}"
+        state: present
+
+    - name: Contenedor MongoDB
+      containers.podman.podman_container:
+        name: mongo
+        image: docker.io/library/mongo:6
+        network: obs5g
+        state: started
+        restart_policy: always
+
+    - name: Esperar a que MongoDB responda
+      ansible.builtin.command: podman exec mongo mongosh --quiet --eval "db.runCommand({ping:1})"
+      register: mongo_ping
+      retries: 15
+      delay: 4
+      until: mongo_ping.rc == 0
+      changed_when: false
+
+    - name: Descargar open5gs-dbctl
+      ansible.builtin.get_url:
+        url: https://raw.githubusercontent.com/open5gs/open5gs/main/misc/db/open5gs-dbctl
+        dest: "{{ playbook_dir }}/open5gs-dbctl"
+        mode: '0755'
+
+    - name: Copiar dbctl al contenedor mongo
+      ansible.builtin.command: podman cp "{{ playbook_dir }}/open5gs-dbctl" mongo:/usr/local/bin/open5gs-dbctl
+
+    - name: Dar de alta N suscriptores
+      ansible.builtin.command: >
+        podman exec -e DB_URI=mongodb://localhost/open5gs mongo
+        open5gs-dbctl add {{ imsi_base }}{{ item }} {{ ki }} {{ opc }}
+      loop: "{{ range(1, num_ues + 1) | list }}"
+      register: dbctl
+      changed_when: "'already exists' not in dbctl.stdout"
+      failed_when: dbctl.rc != 0 and 'already exists' not in (dbctl.stdout + dbctl.stderr)
+
+    - name: Contenedor Open5GS + UERANSIM (Core + gNB)
+      containers.podman.podman_container:
+        name: open5gs
+        image: open5gs-ueransim
+        network: obs5g
+        state: started
+        restart_policy: always
+        privileged: true
+        cap_add: [NET_ADMIN]
+        device: ["/dev/net/tun"]
+        ports: ["9091:9091"]
+
+    - name: Esperar a que la gNB arranque
+      ansible.builtin.pause:
+        seconds: 8
+
+    - name: Generar la config de cada UE dentro del contenedor
+      ansible.builtin.template:
+        src: templates/ue.yaml.j2
+        dest: "/tmp/ue{{ item }}.yaml"
+      loop: "{{ range(1, num_ues + 1) | list }}"
+      vars:
+        imsi: "{{ imsi_base }}{{ item }}"
+
+    - name: Copiar las configs de UE al contenedor y lanzarlos
+      ansible.builtin.shell: |
+        podman cp /tmp/ue{{ item }}.yaml open5gs:/tmp/ue{{ item }}.yaml
+        podman exec -d open5gs /opt/UERANSIM/build/nr-ue -c /tmp/ue{{ item }}.yaml
+      loop: "{{ range(1, num_ues + 1) | list }}"
+
+    - name: Contenedor Prometheus
+      containers.podman.podman_container:
+        name: prometheus
+        image: docker.io/prom/prometheus
+        network: obs5g
+        state: started
+        restart_policy: always
+        ports: ["9090:9090"]
+        volumes:
+          - "{{ playbook_dir }}/config/prometheus.yml:/etc/prometheus/prometheus.yml:Z"
+          - "prometheus-data:/prometheus"
+
+    - name: Contenedor Grafana
+      containers.podman.podman_container:
+        name: grafana
+        image: docker.io/grafana/grafana
+        network: obs5g
+        state: started
+        restart_policy: always
+        ports: ["3000:3000"]
+        volumes: 
+          - "{{ playbook_dir }}/grafana/provisioning:/etc/grafana/provisioning:Z"
+          - "{{ playbook_dir }}/grafana/dashboards:/var/lib/grafana/dashboards:Z"
